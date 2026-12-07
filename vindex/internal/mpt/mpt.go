@@ -671,6 +671,36 @@ func (m *Manager) CommitBatchAndPersist(batch Batch, version int64, onCommitted 
 	return actualRoot, nil
 }
 
+// CommitBatch applies a pre-validated Batch in memory and records the version snapshot without flushing to disk.
+// Callers must invoke Persist() before considering the committed version durable across restarts.
+func (m *Manager) CommitBatch(batch Batch, version int64) ([sha256.Size]byte, error) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+
+	m.lockTreeWrite()
+	defer m.treeMu.Unlock()
+
+	if m.syncCtl != nil {
+		m.syncCtl.deferSync = true
+		defer func() { m.syncCtl.deferSync = false }()
+	}
+	if len(batch.changes) > 0 {
+		m.exact.Store(false)
+		for _, kv := range batch.changes {
+			if err := m.tree.Set(kv.Key, kv.Val); err != nil {
+				return [sha256.Size]byte{}, fmt.Errorf("tree.Set failed for key %q: %w", kv.Key, err)
+			}
+		}
+	}
+	snap, err := m.tree.Snap(version)
+	if err != nil {
+		return [sha256.Size]byte{}, fmt.Errorf("tree.Snap failed: %w", err)
+	}
+	m.currentRoot = [sha256.Size]byte(snap.Hash)
+	m.exact.Store(true)
+	return m.currentRoot, nil
+}
+
 // CommitKeysWithVersion applies variable-length key mutations, records the version watermark, and returns the new root hash.
 func (m *Manager) CommitKeysWithVersion(mutations map[string][sha256.Size]byte, version int64) ([sha256.Size]byte, error) {
 	batch, err := PrepareBatch(mutations)
