@@ -20,11 +20,13 @@ package auditor
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/http/pprof"
@@ -65,13 +67,18 @@ var (
 	keyVerifierLastRoot        = []byte("meta:verifier:last_root")
 	keyVerifierLastOutCP       = []byte("meta:verifier:last_out_cp")
 	keyVerifierLastInCP        = []byte("meta:verifier:last_in_cp")
-	keyVerifierFrom            = []byte("meta:verifier:from")
-	keyVerifierInputOrigin     = []byte("meta:verifier:input_origin")
+	keyVerifierFrom              = []byte("meta:verifier:from")
+	keyVerifierInputOrigin       = []byte("meta:verifier:input_origin")
+	keyVerifierInputCompactRange = []byte("meta:verifier:input_compact_range")
 )
 
 const (
 	defaultCommitBatchSize          uint64 = 16384
 	defaultCoarseCheckpointInterval uint64 = 1_000_000
+	auditPersistInterval                   = 10 * time.Second
+	auditProgressInterval                  = 5 * time.Second
+	auditSmallStepMaxInput                 = 256
+	auditPrefetchWindow                    = 16384
 )
 
 // RootMismatchError provides structured diagnostic details when a local MPT root calculation
@@ -103,6 +110,93 @@ type logSource interface {
 	ConsistencyProof(ctx context.Context, smaller, larger uint64) ([][]byte, error)
 }
 
+type compactRangeSource interface {
+	CompactRangeAt(ctx context.Context, size, treeSize uint64, treeHash [sha256.Size]byte) ([][sha256.Size]byte, error)
+	SetSkipTileAuth(skip bool)
+}
+
+// inputCompactRange maintains an incremental RFC 6962 compact Merkle tree range over Input Log leaf hashes.
+type inputCompactRange struct {
+	size   uint64
+	hashes [][sha256.Size]byte
+}
+
+func (r *inputCompactRange) clone() *inputCompactRange {
+	if r == nil {
+		return &inputCompactRange{}
+	}
+	return &inputCompactRange{
+		size:   r.size,
+		hashes: slices.Clone(r.hashes),
+	}
+}
+
+func (r *inputCompactRange) appendHash(leafHash [sha256.Size]byte) {
+	h := leafHash
+	trailingOnes := bits.TrailingZeros64(^r.size)
+	for range trailingOnes {
+		idx := len(r.hashes) - 1
+		left := r.hashes[idx]
+		r.hashes = r.hashes[:idx]
+		h = wire.InteriorHash(left, h)
+	}
+	r.hashes = append(r.hashes, h)
+	r.size++
+}
+
+func (r *inputCompactRange) root() [sha256.Size]byte {
+	if r == nil || r.size == 0 || len(r.hashes) == 0 {
+		return wire.EmptyRoot()
+	}
+	ln := len(r.hashes)
+	mth := r.hashes[ln-1]
+	for i := ln - 2; i >= 0; i-- {
+		mth = wire.InteriorHash(r.hashes[i], mth)
+	}
+	return mth
+}
+
+func (r *inputCompactRange) marshal() []byte {
+	if r == nil {
+		var zero [8]byte
+		return zero[:]
+	}
+	buf := make([]byte, 8+len(r.hashes)*sha256.Size)
+	binary.BigEndian.PutUint64(buf[0:8], r.size)
+	off := 8
+	for _, h := range r.hashes {
+		copy(buf[off:off+sha256.Size], h[:])
+		off += sha256.Size
+	}
+	return buf
+}
+
+func unmarshalInputCompactRange(b []byte) (*inputCompactRange, error) {
+	if len(b) < 8 {
+		return nil, fmt.Errorf("input compact range too short: %d bytes", len(b))
+	}
+	sz := binary.BigEndian.Uint64(b[0:8])
+	wantHashes := bits.OnesCount64(sz)
+	wantLen := 8 + wantHashes*sha256.Size
+	if len(b) != wantLen {
+		return nil, fmt.Errorf("input compact range length %d != expected %d for size %d", len(b), wantLen, sz)
+	}
+	hashes := make([][sha256.Size]byte, wantHashes)
+	off := 8
+	for i := range wantHashes {
+		copy(hashes[i][:], b[off:off+sha256.Size])
+		off += sha256.Size
+	}
+	return &inputCompactRange{size: sz, hashes: hashes}, nil
+}
+
+type batchIndexer interface {
+	IndexMappedBatch(ctx context.Context, batch *kvstore.MappedBatch, rawTargetCP []byte, targetSize uint64) (*kvstore.IndexResult, error)
+	StageMappedBatch(ctx context.Context, staged *kvstore.Batch, persistedKVSize uint64, batch *kvstore.MappedBatch, targetSize uint64) (*kvstore.IndexResult, error)
+	GetKeyValueRoots(ctx context.Context, keys []string, targetSize uint64) (map[string][sha256.Size]byte, error)
+	ClearCache()
+}
+
 // Config defines the runtime configuration for the VIndex Auditor.
 type Config struct {
 	InputLogURL     string
@@ -129,6 +223,7 @@ type Config struct {
 	FetchWorkers             int
 	DBCacheSizeMB            int
 	DBMaxOpenFiles           int
+	CompactOnly              bool
 
 	outputFetcher logSource
 	inputFetcher  logSource
@@ -151,7 +246,7 @@ type Verifier struct {
 
 	db        *kvstore.DB
 	mptMgr    *mpt.Manager
-	indexer   *kvstore.KVIndexer
+	indexer   batchIndexer
 	tileCache ingest.TileCache
 	pipeline  *ingest.IngestionPipeline
 
@@ -166,6 +261,9 @@ type Verifier struct {
 	verifiedFrom         uint64
 	hasOrigin            bool
 	verifiedInputOrigin  string
+	useInputCR           bool
+	inputCRSource        compactRangeSource
+	inputCR              *inputCompactRange
 
 	stateMu            sync.RWMutex
 	isHalted           bool
@@ -241,11 +339,18 @@ func New(cfg Config) (*Verifier, error) {
 	if dir == ":memory:" {
 		dir = ""
 	}
-	db, err := kvstore.Open(dir, &kvstore.Options{
+	dbOpts := &kvstore.Options{
 		CacheSizeMB:  cfg.DBCacheSizeMB,
 		MaxOpenFiles: cfg.DBMaxOpenFiles,
 		ChunkSize:    cfg.ChunkSize,
-	})
+	}
+	if cfg.CompactOnly {
+		if dbOpts.CacheSizeMB == 0 {
+			dbOpts.CacheSizeMB = 32
+		}
+		dbOpts.MemTableSizeMB = 16
+	}
+	db, err := kvstore.Open(dir, dbOpts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open KV store: %w", err)
 	}
@@ -256,11 +361,18 @@ func New(cfg Config) (*Verifier, error) {
 		return nil, fmt.Errorf("failed to open MPT at %q: %w", cfg.MPTDir, err)
 	}
 
+	var idx batchIndexer
+	if cfg.CompactOnly {
+		idx = kvstore.NewCompactIndexer(db, dir == "")
+	} else {
+		idx = kvstore.NewKVIndexer(db)
+	}
+
 	v := &Verifier{
 		cfg:     cfg,
 		db:      db,
 		mptMgr:  mptMgr,
-		indexer: kvstore.NewKVIndexer(db),
+		indexer: idx,
 	}
 	failInit := func(err error) (*Verifier, error) {
 		_ = v.Close()
@@ -365,6 +477,22 @@ func New(cfg Config) (*Verifier, error) {
 		v.hasOrigin = true
 	}
 
+	if crRaw, err := v.db.GetMetadata(keyVerifierInputCompactRange); err != nil {
+		return failInit(fmt.Errorf("failed to read persisted input compact range: %w", err))
+	} else if len(crRaw) > 0 {
+		cr, uErr := unmarshalInputCompactRange(crRaw)
+		if uErr != nil {
+			return failInit(fmt.Errorf("corrupt persisted input compact range: %w", uErr))
+		}
+		if cr.size != v.verifiedInputSize {
+			return failInit(fmt.Errorf("persisted input compact range size (%d) != verified input watermark (%d)", cr.size, v.verifiedInputSize))
+		}
+		if v.verifiedInputSize > 0 && v.verifiedInputHash != ([sha256.Size]byte{}) && cr.root() != v.verifiedInputHash {
+			return failInit(fmt.Errorf("persisted input compact range root %x != verified input hash %x at size %d", cr.root(), v.verifiedInputHash, v.verifiedInputSize))
+		}
+		v.inputCR = cr
+	}
+
 	if cfg.outputFetcher != nil {
 		v.outputFetcher = cfg.outputFetcher
 	} else if cfg.OutputLogURL != "" {
@@ -399,6 +527,12 @@ func New(cfg Config) (*Verifier, error) {
 	v.pipeline = ingest.NewPipeline(v.inputFetcher, v.tileCache, cfg.WASMHost, cfg.WASMWorkers)
 	if cfg.FetchWorkers > 0 {
 		v.pipeline.SetFetchWorkers(cfg.FetchWorkers)
+	}
+	if crs, ok := v.inputFetcher.(compactRangeSource); ok {
+		v.useInputCR = true
+		v.inputCRSource = crs
+		crs.SetSkipTileAuth(true)
+		v.pipeline.SetComputeLeafHashes(true)
 	}
 
 	metrics.ResetAuditorRootMismatch()
@@ -535,6 +669,53 @@ func (v *Verifier) fetchLatestInputCheckpoint(ctx context.Context) (*log.Checkpo
 		v.verifiedInputCPHash = root
 	}
 	return verifiedCP, root, nil
+}
+
+func (v *Verifier) ensureInputCRSeeded(ctx context.Context, startSize, latestInSize uint64, latestInHash [sha256.Size]byte) (*inputCompactRange, error) {
+	if v.inputCR != nil && v.inputCR.size == startSize {
+		return v.inputCR.clone(), nil
+	}
+	if startSize == 0 {
+		v.inputCR = &inputCompactRange{}
+		return &inputCompactRange{}, nil
+	}
+	hashes, err := v.inputCRSource.CompactRangeAt(ctx, startSize, latestInSize, latestInHash)
+	if err != nil {
+		return nil, fmt.Errorf("failed to seed input compact range at size %d: %w", startSize, err)
+	}
+	cr := &inputCompactRange{size: startSize, hashes: hashes}
+	if startSize == v.verifiedInputSize {
+		v.inputCR = cr.clone()
+	}
+	return cr, nil
+}
+
+// verifyInputRootWithFallback checks that workingCR matches outLeaf.InputRoot.
+// On mismatch, it checks outLeaf.InputRoot against the signed latestInCP via ConsistencyProof
+// to distinguish an operator-forged input-root (permanent halt) from a corrupted input bundle in transit (retryable).
+func (v *Verifier) verifyInputRootWithFallback(
+	ctx context.Context,
+	leafIdx uint64,
+	workingCR *inputCompactRange,
+	outLeaf *wire.OutputLogLeaf,
+	latestInCP *log.Checkpoint,
+	latestInHash [sha256.Size]byte,
+) error {
+	targetInputSize := outLeaf.InCP.Size
+	if workingCR.size != targetInputSize {
+		return fmt.Errorf("input compact range size mismatch at leaf %d: got %d, want %d", leafIdx, workingCR.size, targetInputSize)
+	}
+	localRoot := workingCR.root()
+	if localRoot == outLeaf.InputRoot {
+		return nil
+	}
+	// Mismatch: verify whether outLeaf.InputRoot is actually consistent with the signed Input Log checkpoint.
+	if err := v.verifyLogConsistency(ctx, v.inputFetcher, targetInputSize, outLeaf.InputRoot, latestInCP.Size, latestInHash, fmt.Sprintf("leaf %d fallback -> latest input log", leafIdx)); err != nil {
+		return err
+	}
+	// outLeaf.InputRoot is consistent with the signed checkpoint, so the streamed entry bundles
+	// did not hash to the authentic Input Log tree (transient/corrupted bundle in transit; retryable).
+	return fmt.Errorf("input bundle authentication mismatch at leaf %d (size %d): streamed root %x != verified input-root %x", leafIdx, targetInputSize, localRoot, outLeaf.InputRoot)
 }
 
 func (v *Verifier) verifyLeafMetadata(leafIdx uint64, outLeaf *wire.OutputLogLeaf, latestInOrigin string) error {
@@ -721,6 +902,143 @@ func (v *Verifier) VerifyOnce(ctx context.Context) error {
 		}
 	}()
 
+	type auditPassState struct {
+		totalOutLeaves uint64
+		startOutIdx    uint64
+		startTime      time.Time
+		lastProgress   time.Time
+		lastPersist    time.Time
+		dirtyDurable   bool
+		dirtyInput     uint64
+		lastTargetIn   uint64
+
+		prefetchStart  uint64
+		prefetchEnd    uint64
+		prefetchByLeaf map[uint64][]string
+		prefetchHashes [][sha256.Size]byte
+	}
+	now := time.Now()
+	pass := &auditPassState{
+		totalOutLeaves: outCP.Size,
+		startOutIdx:    v.verifiedOutputSize,
+		startTime:      now,
+		lastProgress:   now,
+		lastPersist:    now,
+	}
+
+	flushDurable := func() error {
+		if !pass.dirtyDurable {
+			return nil
+		}
+		if err := v.db.Sync(); err != nil {
+			return fmt.Errorf("failed to sync verified chunks and watermarks: %w", err)
+		}
+		if err := v.mptMgr.Persist(); err != nil {
+			return fmt.Errorf("failed to persist verified MPT state: %w", err)
+		}
+		if v.tileCache != nil && pass.lastTargetIn >= ingest.DefaultBundleSize {
+			_, _ = v.tileCache.PruneBefore(pass.lastTargetIn)
+		}
+		pass.dirtyDurable = false
+		pass.dirtyInput = 0
+		pass.lastPersist = time.Now()
+		return nil
+	}
+
+	// Pre-scan the max target input-size and input-root across upcoming output leaves in outBundles so
+	// small-step prefetching never reads past the highest input index actually audited in this pass,
+	// and compact-range mode can anchor the pass tip to latestInCP with a single fail-fast proof.
+	var maxPassInputSize uint64
+	var maxPassInputRoot [sha256.Size]byte
+	var maxPassLeafIdx uint64
+	for bi := len(outBundles) - 1; bi >= 0; bi-- {
+		b := outBundles[bi]
+		if b == nil {
+			continue
+		}
+		for off := len(b.Leaves) - 1; off >= 0; off-- {
+			idx := b.StartLeafIdx + uint64(off)
+			if idx >= outCP.Size {
+				continue
+			}
+			if idx < v.verifiedOutputSize {
+				break
+			}
+			if parsed, pErr := wire.ParseOutputLogLeafFull(b.Leaves[off]); pErr == nil {
+				maxPassInputSize = parsed.InCP.Size
+				maxPassInputRoot = parsed.InputRoot
+				maxPassLeafIdx = idx
+			}
+			break
+		}
+		if maxPassInputSize > 0 {
+			break
+		}
+	}
+	if v.useInputCR && maxPassInputSize > 0 && maxPassInputSize <= latestInCP.Size {
+		if err := v.verifyLogConsistency(ctx, v.inputFetcher, maxPassInputSize, maxPassInputRoot, latestInCP.Size, latestInHash, fmt.Sprintf("pass tip leaf %d -> latest input log", maxPassLeafIdx)); err != nil {
+			return err
+		}
+	}
+
+	consumePrefetched := func(startIdx, endIdx uint64) (*kvstore.MappedBatch, [][sha256.Size]byte, bool) {
+		if pass.prefetchByLeaf == nil || startIdx < pass.prefetchStart || endIdx > pass.prefetchEnd {
+			return nil, nil, false
+		}
+		keyIndices := make(map[string][]uint64)
+		for i := startIdx; i < endIdx; i++ {
+			if keys, ok := pass.prefetchByLeaf[i]; ok {
+				for _, k := range keys {
+					keyIndices[k] = append(keyIndices[k], i)
+				}
+				delete(pass.prefetchByLeaf, i)
+			}
+		}
+		var hashes [][sha256.Size]byte
+		if len(pass.prefetchHashes) > 0 {
+			base := pass.prefetchEnd - uint64(len(pass.prefetchHashes))
+			hashes = pass.prefetchHashes[startIdx-base : endIdx-base]
+		}
+		pass.prefetchStart = endIdx
+		return &kvstore.MappedBatch{
+			StartLeafIdx: startIdx,
+			EndLeafIdx:   endIdx,
+			KeyIndices:   keyIndices,
+		}, hashes, true
+	}
+
+	prefetchRange := func(startIdx, minEndIdx, limitEndIdx uint64) error {
+		windowEnd := min(startIdx+auditPrefetchWindow, limitEndIdx)
+		if windowEnd < minEndIdx {
+			windowEnd = minEndIdx
+		}
+		setFetcherTreeState(v.inputFetcher, latestInCP.Size, latestInHash)
+		batchChan, errChan := v.pipeline.StreamBatches(ctx, startIdx, windowEnd)
+		byLeaf := make(map[uint64][]string, windowEnd-startIdx)
+		var hashes [][sha256.Size]byte
+		if v.useInputCR {
+			hashes = make([][sha256.Size]byte, 0, windowEnd-startIdx)
+		}
+		for batch := range batchChan {
+			for k, idxs := range batch.KeyIndices {
+				for _, li := range idxs {
+					byLeaf[li] = append(byLeaf[li], k)
+				}
+			}
+			if v.useInputCR {
+				hashes = append(hashes, batch.LeafHashes...)
+			}
+		}
+		if err := <-errChan; err != nil {
+			return err
+		}
+		pass.prefetchStart = startIdx
+		pass.prefetchEnd = windowEnd
+		pass.prefetchByLeaf = byLeaf
+		pass.prefetchHashes = hashes
+		return nil
+	}
+
 	nextIdx := v.verifiedOutputSize
 	for _, b := range outBundles {
 		if b == nil {
@@ -735,13 +1053,61 @@ func (v *Verifier) VerifyOnce(ctx context.Context) error {
 				break
 			}
 			if idx != nextIdx {
+				_ = flushDurable()
 				return fmt.Errorf("unexpected gap in output log bundles: got index %d, want %d", idx, nextIdx)
 			}
-			if err := v.verifyLeaf(ctx, idx, leafData, &latestInCP, &latestInHash); err != nil {
+			deferSync := idx+1 < outCP.Size
+			var fetchSmallStep func(startIdx, endIdx uint64) (*kvstore.MappedBatch, [][sha256.Size]byte, bool, error)
+			if deferSync && maxPassInputSize > 0 {
+				fetchSmallStep = func(startIdx, endIdx uint64) (*kvstore.MappedBatch, [][sha256.Size]byte, bool, error) {
+					if endIdx-startIdx > auditSmallStepMaxInput {
+						return nil, nil, false, nil
+					}
+					if mb, hs, ok := consumePrefetched(startIdx, endIdx); ok {
+						return mb, hs, true, nil
+					}
+					limitEnd := min(maxPassInputSize, latestInCP.Size)
+					if limitEnd <= endIdx {
+						return nil, nil, false, nil
+					}
+					if err := prefetchRange(startIdx, endIdx, limitEnd); err != nil {
+						return nil, nil, false, err
+					}
+					mb, hs, ok := consumePrefetched(startIdx, endIdx)
+					return mb, hs, ok, nil
+				}
+			}
+			deltaIn, err := v.verifyLeaf(ctx, idx, leafData, &latestInCP, &latestInHash, deferSync, fetchSmallStep)
+			if err != nil {
+				// Preserve exact forensic state of all previously verified leaves (0..idx-1) on disk.
+				_ = flushDurable()
 				return err
 			}
+			if deferSync {
+				pass.dirtyDurable = true
+				pass.dirtyInput += deltaIn
+				pass.lastTargetIn = v.verifiedInputSize
+				if pass.dirtyInput >= v.cfg.CoarseCheckpointInterval || time.Since(pass.lastPersist) >= auditPersistInterval {
+					if err := flushDurable(); err != nil {
+						return err
+					}
+				}
+			} else {
+				pass.dirtyDurable = false
+				pass.dirtyInput = 0
+				pass.lastTargetIn = v.verifiedInputSize
+			}
 			nextIdx++
+			if time.Since(pass.lastProgress) >= auditProgressInterval {
+				elapsed := time.Since(pass.startTime).Seconds()
+				doneOut := nextIdx - pass.startOutIdx
+				klog.Infof("Audit progress: output_leaf=%d/%d input_size=%d (%.1f out_leaves/s)", nextIdx, outCP.Size, v.verifiedInputSize, float64(doneOut)/elapsed)
+				pass.lastProgress = time.Now()
+			}
 		}
+	}
+	if err := flushDurable(); err != nil {
+		return err
 	}
 	if nextIdx != outCP.Size {
 		return fmt.Errorf("incomplete output log bundle stream: reached %d, want %d", nextIdx, outCP.Size)
@@ -755,57 +1121,74 @@ func (v *Verifier) verifyLeaf(
 	leafData []byte,
 	latestInCP **log.Checkpoint,
 	latestInHash *[sha256.Size]byte,
-) error {
+	deferSync bool,
+	fetchSmallStep func(startIdx, endIdx uint64) (*kvstore.MappedBatch, [][sha256.Size]byte, bool, error),
+) (uint64, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
 
 	outLeaf, err := wire.ParseOutputLogLeafFull(leafData)
 	if err != nil {
-		return v.halt(fmt.Errorf("leaf %d format corrupted: %w", leafIdx, err))
+		return 0, v.halt(fmt.Errorf("leaf %d format corrupted: %w", leafIdx, err))
 	}
 	targetInputSize := outLeaf.InCP.Size
 	if targetInputSize > math.MaxInt64 {
-		return v.halt(fmt.Errorf("leaf %d target input size %d overflows int64 MPT version", leafIdx, targetInputSize))
+		return 0, v.halt(fmt.Errorf("leaf %d target input size %d overflows int64 MPT version", leafIdx, targetInputSize))
 	}
 	if targetInputSize < v.verifiedInputSize {
-		return v.halt(fmt.Errorf("%w: leaf %d target size %d < verified size %d", errMonotonicityBroken, leafIdx, targetInputSize, v.verifiedInputSize))
+		return 0, v.halt(fmt.Errorf("%w: leaf %d target size %d < verified size %d", errMonotonicityBroken, leafIdx, targetInputSize, v.verifiedInputSize))
 	}
 
 	if *latestInCP == nil || targetInputSize > (*latestInCP).Size {
 		newInCP, newInHash, err := v.fetchLatestInputCheckpoint(ctx)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		*latestInCP = newInCP
 		*latestInHash = newInHash
 		if targetInputSize > (*latestInCP).Size {
-			return v.halt(fmt.Errorf("%w: leaf %d target input size %d exceeds latest signed input log checkpoint size %d", errConsistencyFailed, leafIdx, targetInputSize, (*latestInCP).Size))
+			return 0, v.halt(fmt.Errorf("%w: leaf %d target input size %d exceeds latest signed input log checkpoint size %d", errConsistencyFailed, leafIdx, targetInputSize, (*latestInCP).Size))
 		}
 	}
 
 	if err := v.verifyLeafMetadata(leafIdx, outLeaf, (*latestInCP).Origin); err != nil {
-		return err
+		return 0, err
 	}
 	if targetInputSize == 0 && outLeaf.InputRoot != wire.EmptyRoot() {
-		return v.halt(fmt.Errorf("%w: leaf %d input-size 0 has non-empty input-root %x", errConsistencyFailed, leafIdx, outLeaf.InputRoot))
+		return 0, v.halt(fmt.Errorf("%w: leaf %d input-size 0 has non-empty input-root %x", errConsistencyFailed, leafIdx, outLeaf.InputRoot))
 	}
 	if targetInputSize == outLeaf.From && outLeaf.MPTRoot != wire.EmptyRoot() {
-		return v.halt(fmt.Errorf("%w: leaf %d empty range [from=%d, input-size=%d) has non-empty mpt-root %x", errConsistencyFailed, leafIdx, outLeaf.From, targetInputSize, outLeaf.MPTRoot))
+		return 0, v.halt(fmt.Errorf("%w: leaf %d empty range [from=%d, input-size=%d) has non-empty mpt-root %x", errConsistencyFailed, leafIdx, outLeaf.From, targetInputSize, outLeaf.MPTRoot))
 	}
 
-	// Both (v.verifiedInputSize, v.verifiedInputHash) and (targetInputSize, outLeaf.InputRoot) are verified
-	// consistent with ((*latestInCP).Size, *latestInHash) using the live latestInCP partial tile.
-	if err := v.verifyLogConsistency(ctx, v.inputFetcher, targetInputSize, outLeaf.InputRoot, (*latestInCP).Size, *latestInHash, fmt.Sprintf("leaf %d -> latest input log", leafIdx)); err != nil {
-		return err
+	// When compact-range input verification is active, skip per-leaf remote ConsistencyProof calls:
+	// the running local Input Log compact range verifies outLeaf.InputRoot directly against streamed leaves,
+	// with automatic ConsistencyProof fallback on any mismatch.
+	if !v.useInputCR {
+		if err := v.verifyLogConsistency(ctx, v.inputFetcher, targetInputSize, outLeaf.InputRoot, (*latestInCP).Size, *latestInHash, fmt.Sprintf("leaf %d -> latest input log", leafIdx)); err != nil {
+			return 0, err
+		}
 	}
 	if v.verifiedInputSize > 0 && targetInputSize == v.verifiedInputSize && outLeaf.InputRoot != v.verifiedInputHash {
-		return v.halt(fmt.Errorf("%w: leaf %d input-root %x != verified input-root %x at size %d", errConsistencyFailed, leafIdx, outLeaf.InputRoot, v.verifiedInputHash, targetInputSize))
+		return 0, v.halt(fmt.Errorf("%w: leaf %d input-root %x != verified input-root %x at size %d", errConsistencyFailed, leafIdx, outLeaf.InputRoot, v.verifiedInputHash, targetInputSize))
 	}
 
 	startInputSize := max(v.verifiedInputSize, outLeaf.From)
 	if v.verifiedOutputSize == 0 && targetInputSize-startInputSize > v.cfg.CoarseCheckpointInterval {
-		return v.verifyGenesisBackfillLeaf(ctx, leafIdx, outLeaf, targetInputSize, *latestInCP, *latestInHash)
+		if err := v.verifyGenesisBackfillLeaf(ctx, leafIdx, outLeaf, targetInputSize, *latestInCP, *latestInHash); err != nil {
+			return 0, err
+		}
+		return targetInputSize - startInputSize, nil
+	}
+
+	var workingCR *inputCompactRange
+	if v.useInputCR {
+		var sErr error
+		workingCR, sErr = v.ensureInputCRSeeded(ctx, startInputSize, (*latestInCP).Size, *latestInHash)
+		if sErr != nil {
+			return 0, sErr
+		}
 	}
 
 	stagedBatch := v.db.NewIndexedBatch()
@@ -813,73 +1196,112 @@ func (v *Verifier) verifyLeaf(
 
 	var allModifiedValueRoots map[string][sha256.Size]byte
 	if targetInputSize > startInputSize {
-		setFetcherTreeState(v.inputFetcher, (*latestInCP).Size, *latestInHash)
-		batchChan, errChan := v.pipeline.StreamBatches(ctx, startInputSize, targetInputSize)
-		var merged *ingest.MappedBatch
-		for batch := range batchChan {
-			if merged == nil {
-				merged = batch
-			} else {
-				merged.Merge(batch)
+		var mappedBatch *kvstore.MappedBatch
+		var leafHashes [][sha256.Size]byte
+		if fetchSmallStep != nil {
+			mb, hs, ok, fErr := fetchSmallStep(startInputSize, targetInputSize)
+			if fErr != nil {
+				if !errors.Is(ctx.Err(), context.Canceled) && isFatalWASMError(fErr) {
+					return 0, v.halt(fmt.Errorf("deterministic WASM fault for leaf %d: %w", leafIdx, fErr))
+				}
+				return 0, fmt.Errorf("input streaming failed for leaf %d [%d, %d): %w", leafIdx, startInputSize, targetInputSize, fErr)
+			}
+			if ok {
+				mappedBatch = mb
+				leafHashes = hs
 			}
 		}
-		if err := <-errChan; err != nil {
-			if !errors.Is(ctx.Err(), context.Canceled) && isFatalWASMError(err) {
-				return v.halt(fmt.Errorf("deterministic WASM fault for leaf %d: %w", leafIdx, err))
+		if mappedBatch == nil {
+			setFetcherTreeState(v.inputFetcher, (*latestInCP).Size, *latestInHash)
+			batchChan, errChan := v.pipeline.StreamBatches(ctx, startInputSize, targetInputSize)
+			var merged *ingest.MappedBatch
+			for batch := range batchChan {
+				if merged == nil {
+					merged = batch
+				} else {
+					merged.Merge(batch)
+				}
 			}
-			return fmt.Errorf("input streaming failed for leaf %d [%d, %d): %w", leafIdx, startInputSize, targetInputSize, err)
+			if err := <-errChan; err != nil {
+				if !errors.Is(ctx.Err(), context.Canceled) && isFatalWASMError(err) {
+					return 0, v.halt(fmt.Errorf("deterministic WASM fault for leaf %d: %w", leafIdx, err))
+				}
+				return 0, fmt.Errorf("input streaming failed for leaf %d [%d, %d): %w", leafIdx, startInputSize, targetInputSize, err)
+			}
+			if merged != nil && merged.EndLeafIdx > merged.StartLeafIdx {
+				mappedBatch = &kvstore.MappedBatch{
+					StartLeafIdx: merged.StartLeafIdx,
+					EndLeafIdx:   merged.EndLeafIdx,
+					KeyIndices:   merged.KeyIndices,
+				}
+				leafHashes = merged.LeafHashes
+			}
 		}
-		if merged != nil && merged.EndLeafIdx > merged.StartLeafIdx {
-			res, err := v.indexer.StageMappedBatch(ctx, stagedBatch, startInputSize, &kvstore.MappedBatch{
-				StartLeafIdx: merged.StartLeafIdx,
-				EndLeafIdx:   merged.EndLeafIdx,
-				KeyIndices:   merged.KeyIndices,
-			}, targetInputSize)
+		if v.useInputCR {
+			for _, h := range leafHashes {
+				workingCR.appendHash(h)
+			}
+			if err := v.verifyInputRootWithFallback(ctx, leafIdx, workingCR, outLeaf, *latestInCP, *latestInHash); err != nil {
+				return 0, err
+			}
+		}
+		if mappedBatch != nil && mappedBatch.EndLeafIdx > mappedBatch.StartLeafIdx {
+			res, err := v.indexer.StageMappedBatch(ctx, stagedBatch, startInputSize, mappedBatch, targetInputSize)
 			if err != nil {
-				return fmt.Errorf("indexing error [%d, %d): %w", merged.StartLeafIdx, merged.EndLeafIdx, err)
+				return 0, fmt.Errorf("indexing error [%d, %d): %w", mappedBatch.StartLeafIdx, mappedBatch.EndLeafIdx, err)
 			}
 			allModifiedValueRoots = res.ModifiedKeyValueRoots
+		}
+	} else if v.useInputCR {
+		if err := v.verifyInputRootWithFallback(ctx, leafIdx, workingCR, outLeaf, *latestInCP, *latestInHash); err != nil {
+			return 0, err
 		}
 	}
 
 	mptBatch, err := mpt.PrepareBatch(allModifiedValueRoots)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	localMPTRoot, err := v.mptMgr.PredictBatch(mptBatch)
 	if err != nil {
-		return fmt.Errorf("MPT predict failed at leaf %d: %w", leafIdx, err)
+		return 0, fmt.Errorf("MPT predict failed at leaf %d: %w", leafIdx, err)
 	}
 	if localMPTRoot != outLeaf.MPTRoot {
-		return v.handleRootMismatch(leafIdx, targetInputSize, localMPTRoot, outLeaf.MPTRoot)
+		return 0, v.handleRootMismatch(leafIdx, targetInputSize, localMPTRoot, outLeaf.MPTRoot)
 	}
 
 	nextOutputSize := leafIdx + 1
-	if err := v.stageWatermarkMetadata(stagedBatch, nextOutputSize, targetInputSize, outLeaf, localMPTRoot); err != nil {
-		return err
+	if err := v.stageWatermarkMetadata(stagedBatch, nextOutputSize, targetInputSize, outLeaf, localMPTRoot, workingCR); err != nil {
+		return 0, err
 	}
-	if err := v.db.Apply(stagedBatch, true); err != nil {
-		return fmt.Errorf("failed to commit verified chunks and watermarks: %w", err)
+	if err := v.db.Apply(stagedBatch, !deferSync); err != nil {
+		return 0, fmt.Errorf("failed to commit verified chunks and watermarks: %w", err)
 	}
 
-	// Update in-memory watermarks immediately after durable Pebble commit so any transient MPT error
+	// Update in-memory watermarks immediately after Pebble commit so any transient MPT error
 	// below triggers catchUpMPT on the next pass rather than a false-positive root mismatch.
-	v.commitInMemoryWatermarks(nextOutputSize, targetInputSize, outLeaf, localMPTRoot)
+	v.commitInMemoryWatermarks(nextOutputSize, targetInputSize, outLeaf, localMPTRoot, workingCR)
 
 	if targetInputSize > startInputSize || (targetInputSize > 0 && (v.mptMgr.PersistedSize() < targetInputSize || !v.mptMgr.IsExact())) {
 		if targetInputSize > math.MaxInt64 {
-			return v.halt(fmt.Errorf("leaf %d target input size %d overflows int64 MPT version", leafIdx, targetInputSize))
+			return 0, v.halt(fmt.Errorf("leaf %d target input size %d overflows int64 MPT version", leafIdx, targetInputSize))
 		}
-		if _, err := v.mptMgr.CommitBatchAndPersist(mptBatch, int64(targetInputSize), nil); err != nil {
-			return fmt.Errorf("MPT commit/persist failed at leaf %d: %w", leafIdx, err)
-		}
-		if v.tileCache != nil && targetInputSize >= ingest.DefaultBundleSize {
-			_, _ = v.tileCache.PruneBefore(targetInputSize)
+		if deferSync {
+			if _, err := v.mptMgr.CommitBatch(mptBatch, int64(targetInputSize)); err != nil {
+				return 0, fmt.Errorf("MPT in-memory commit failed at leaf %d: %w", leafIdx, err)
+			}
+		} else {
+			if _, err := v.mptMgr.CommitBatchAndPersist(mptBatch, int64(targetInputSize), nil); err != nil {
+				return 0, fmt.Errorf("MPT commit/persist failed at leaf %d: %w", leafIdx, err)
+			}
+			if v.tileCache != nil && targetInputSize >= ingest.DefaultBundleSize {
+				_, _ = v.tileCache.PruneBefore(targetInputSize)
+			}
 		}
 	}
 
 	v.updateMetrics(nextOutputSize, targetInputSize, *latestInCP)
-	return nil
+	return targetInputSize - startInputSize, nil
 }
 
 func (v *Verifier) verifyGenesisBackfillLeaf(
@@ -908,6 +1330,15 @@ func (v *Verifier) verifyGenesisBackfillLeaf(
 	}
 	startInputSize := max(min(kvSize, v.mptMgr.PersistedSize()), outLeaf.From)
 
+	var workingCR *inputCompactRange
+	if v.useInputCR {
+		var sErr error
+		workingCR, sErr = v.ensureInputCRSeeded(ctx, startInputSize, latestInCP.Size, latestInHash)
+		if sErr != nil {
+			return sErr
+		}
+	}
+
 	var activeBuffer map[string][sha256.Size]byte
 	if targetInputSize > startInputSize {
 		setFetcherTreeState(v.inputFetcher, latestInCP.Size, latestInHash)
@@ -916,10 +1347,17 @@ func (v *Verifier) verifyGenesisBackfillLeaf(
 		activeBuffer = make(map[string][sha256.Size]byte)
 		var pending *ingest.MappedBatch
 		leavesSinceFlush := uint64(0)
+		genesisStart := time.Now()
+		lastGenesisLog := genesisStart
 
 		flushSlab := func() error {
 			if pending == nil || pending.EndLeafIdx <= pending.StartLeafIdx {
 				return nil
+			}
+			if v.useInputCR {
+				for _, h := range pending.LeafHashes {
+					workingCR.appendHash(h)
+				}
 			}
 			res, err := v.indexer.IndexMappedBatch(ctx, &kvstore.MappedBatch{
 				StartLeafIdx: pending.StartLeafIdx,
@@ -932,6 +1370,12 @@ func (v *Verifier) verifyGenesisBackfillLeaf(
 			leavesSinceFlush += uint64(pending.Count)
 			maps.Copy(activeBuffer, res.ModifiedKeyValueRoots)
 			pending = nil
+			if time.Since(lastGenesisLog) >= auditProgressInterval {
+				elapsed := time.Since(genesisStart).Seconds()
+				done := res.NewKVSize - startInputSize
+				klog.Infof("Genesis backfill progress: input_size=%d/%d (%.1f%%, %.0f leaves/s)", res.NewKVSize, targetInputSize, 100*float64(done)/float64(targetInputSize-startInputSize), float64(done)/elapsed)
+				lastGenesisLog = time.Now()
+			}
 			if res.NewKVSize < targetInputSize && leavesSinceFlush >= v.cfg.CoarseCheckpointInterval {
 				if err := v.db.Sync(); err != nil {
 					return err
@@ -979,6 +1423,11 @@ func (v *Verifier) verifyGenesisBackfillLeaf(
 	if err := v.db.Sync(); err != nil {
 		return err
 	}
+	if v.useInputCR {
+		if err := v.verifyInputRootWithFallback(ctx, leafIdx, workingCR, outLeaf, latestInCP, latestInHash); err != nil {
+			return err
+		}
+	}
 
 	mptBatch, err := mpt.PrepareBatch(activeBuffer)
 	if err != nil {
@@ -995,13 +1444,13 @@ func (v *Verifier) verifyGenesisBackfillLeaf(
 	nextOutputSize := leafIdx + 1
 	metaBatch := v.db.NewIndexedBatch()
 	defer func() { _ = metaBatch.Close() }()
-	if err := v.stageWatermarkMetadata(metaBatch, nextOutputSize, targetInputSize, outLeaf, localMPTRoot); err != nil {
+	if err := v.stageWatermarkMetadata(metaBatch, nextOutputSize, targetInputSize, outLeaf, localMPTRoot, workingCR); err != nil {
 		return err
 	}
 	if err := v.db.Apply(metaBatch, true); err != nil {
 		return fmt.Errorf("failed to commit genesis watermarks: %w", err)
 	}
-	v.commitInMemoryWatermarks(nextOutputSize, targetInputSize, outLeaf, localMPTRoot)
+	v.commitInMemoryWatermarks(nextOutputSize, targetInputSize, outLeaf, localMPTRoot, workingCR)
 
 	if targetInputSize > math.MaxInt64 {
 		return v.halt(fmt.Errorf("genesis target input size %d overflows int64 MPT version", targetInputSize))
@@ -1021,6 +1470,7 @@ func (v *Verifier) stageWatermarkMetadata(
 	nextOutputSize, targetInputSize uint64,
 	outLeaf *wire.OutputLogLeaf,
 	localMPTRoot [sha256.Size]byte,
+	inputCR *inputCompactRange,
 ) error {
 	if targetInputSize > v.verifiedInputSize {
 		if err := b.SetUint64(kvstore.KeyMetaKVSize, targetInputSize); err != nil {
@@ -1042,6 +1492,11 @@ func (v *Verifier) stageWatermarkMetadata(
 	if err := b.SetUint64(keyVerifierFrom, outLeaf.From); err != nil {
 		return err
 	}
+	if inputCR != nil {
+		if err := b.Set(keyVerifierInputCompactRange, inputCR.marshal()); err != nil {
+			return err
+		}
+	}
 	return b.Set(keyVerifierInputOrigin, []byte(outLeaf.InputOrigin))
 }
 
@@ -1049,12 +1504,16 @@ func (v *Verifier) commitInMemoryWatermarks(
 	nextOutputSize, targetInputSize uint64,
 	outLeaf *wire.OutputLogLeaf,
 	localMPTRoot [sha256.Size]byte,
+	inputCR *inputCompactRange,
 ) {
 	v.verifiedInputHash = outLeaf.InputRoot
 	v.hasFrom = true
 	v.verifiedFrom = outLeaf.From
 	v.hasOrigin = true
 	v.verifiedInputOrigin = outLeaf.InputOrigin
+	if inputCR != nil {
+		v.inputCR = inputCR
+	}
 
 	v.stateMu.Lock()
 	v.verifiedInputSize = targetInputSize

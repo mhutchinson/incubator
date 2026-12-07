@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -70,8 +71,9 @@ func run(ctx context.Context, args []string, onInit func(*auditor.Verifier)) (re
 	fetchWorkers := fs.Int("fetch_workers", 0, "Number of concurrent tile fetch workers (0 = auto).")
 	commitBatchSize := fs.Uint64("commit_batch_size", 0, "Number of leaves accumulated per batch commit (0 = default 16384).")
 	pollInterval := fs.Duration("poll_interval", 0, "Polling interval for new Output Log checkpoints (0 = default 10s).")
-	dbCacheSizeMB := fs.Int("db_cache_size_mb", 0, "Pebble block cache size in megabytes (0 = default 512).")
+	dbCacheSizeMB := fs.Int("db_cache_size_mb", 0, "Pebble block cache size in megabytes (0 = default 512, or 32 with --compact_only).")
 	dbMaxOpenFiles := fs.Int("db_max_open_files", 0, "Maximum open files for Pebble DB (0 = auto).")
+	compactOnly := fs.Bool("compact_only", false, "Store only per-key RFC 6962 compact ranges instead of full entry-index chunks (reduces auditor disk and RAM footprint).")
 
 	metricsAddr := fs.String("metrics_addr", "127.0.0.1:9090", "Internal operational listener address for /metrics, /healthz, /readyz, and pprof.")
 	oneShot := fs.Bool("oneshot", false, "Run verification once against log tip and exit.")
@@ -149,7 +151,11 @@ func run(ctx context.Context, args []string, onInit func(*auditor.Verifier)) (re
 	if err != nil {
 		return fmt.Errorf("failed to read WASM binary %q: %w", cleanWASMPath, err)
 	}
-	wasmHost, err := wasmhost.NewWASMHost(ctx, wasmBytes, *wasmWorkers)
+	effWASMWorkers := *wasmWorkers
+	if effWASMWorkers <= 0 {
+		effWASMWorkers = min(runtime.NumCPU(), 16)
+	}
+	wasmHost, err := wasmhost.NewWASMHost(ctx, wasmBytes, effWASMWorkers)
 	if err != nil {
 		return fmt.Errorf("failed to initialize WASM host from %q: %w", cleanWASMPath, err)
 	}
@@ -171,12 +177,13 @@ func run(ctx context.Context, args []string, onInit func(*auditor.Verifier)) (re
 		DBPath:          cleanDBPath,
 		DBCacheSizeMB:   *dbCacheSizeMB,
 		DBMaxOpenFiles:  *dbMaxOpenFiles,
+		CompactOnly:     *compactOnly,
 		MPTDir:          cleanMPTDir,
 		TileCacheDir:    strings.TrimSpace(*tileCacheDir),
 		MetricsAddr:     effMetricsAddr,
 		PollInterval:    *pollInterval,
 		CommitBatchSize: *commitBatchSize,
-		WASMWorkers:     *wasmWorkers,
+		WASMWorkers:     effWASMWorkers,
 		FetchWorkers:    *fetchWorkers,
 	})
 	if err != nil {
